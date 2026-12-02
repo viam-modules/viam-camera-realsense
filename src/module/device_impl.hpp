@@ -471,9 +471,8 @@ createSingleSensorConfig(std::shared_ptr<DeviceT> dev,
             << " stream profiles, looking for matches";
       }
 
-      if ((not viamConfig.width) or
-          (viamConfig.width == csp.width()) and
-              (not viamConfig.height or (viamConfig.height == csp.height()))) {
+      if (((not viamConfig.width) or (viamConfig.width == csp.width())) and
+          ((not viamConfig.height) or (viamConfig.height == csp.height()))) {
         VIAM_DEVICE_LOG(logger, info)
             << "[createSingleSensorConfig] Found matching "
                "stream profile, enabling";

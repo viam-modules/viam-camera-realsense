@@ -1663,6 +1663,55 @@ TEST_F(DeviceTest, CreateSingleSensorConfig_D415IgnoresInfraredRGB8) {
   EXPECT_NE(result, nullptr);
 }
 
+// Height alone must still filter: with width unset the height check used to
+// be skipped by operator precedence, so the first profile always won.
+TEST_F(DeviceTest, CreateSingleSensorConfig_HeightOnly_FiltersByHeight) {
+  test_utils::LogCaptureFixture log_capture;
+  viam::sdk::LogSource logger;
+
+  auto mock_device = std::make_shared<SimpleDevice>();
+  SimpleSensor color_sensor;
+  color_sensor.set_sensor_type(true, false);
+  EXPECT_CALL(*color_sensor.mock(), supports(_))
+      .Times(::testing::AnyNumber())
+      .WillRepeatedly(Return(false));
+
+  SimpleStreamProfile hd;
+  hd.format_ = RS2_FORMAT_RGB8;
+  hd.width_ = 1280;
+  hd.height_ = 720;
+  hd.fps_ = 30;
+  hd.stream_index_ = 0;
+  SimpleStreamProfile vga = hd;
+  vga.width_ = 640;
+  vga.height_ = 480;
+  color_sensor.set_stream_profiles({hd, vga});
+  mock_device->set_sensors({color_sensor});
+
+  RsResourceConfig viam_config(
+      "test_serial", "test_camera", {realsense::sensors::SensorType::color},
+      std::nullopt, std::optional<int>{480});
+
+  // No profile has height 500, so nothing may be enabled.
+  RsResourceConfig no_match_config(
+      "test_serial", "test_camera", {realsense::sensors::SensorType::color},
+      std::nullopt, std::optional<int>{500});
+
+  EXPECT_NE((createSingleSensorConfig<SimpleDevice, SimpleConfig,
+                                      rs2::color_sensor,
+                                      SimpleVideoStreamProfile,
+                                      RsResourceConfig>(mock_device,
+                                                        viam_config, logger)),
+            nullptr);
+  EXPECT_EQ((createSingleSensorConfig<SimpleDevice, SimpleConfig,
+                                      rs2::color_sensor,
+                                      SimpleVideoStreamProfile,
+                                      RsResourceConfig>(
+                mock_device, no_match_config, logger)),
+            nullptr)
+      << "A height no profile offers must not match when width is unset";
+}
+
 TEST_F(DeviceTest, CreateSwD2CAlignConfig_D415IgnoresInfraredRGB8) {
   test_utils::LogCaptureFixture log_capture;
   viam::sdk::LogSource logger;
