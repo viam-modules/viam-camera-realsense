@@ -116,16 +116,21 @@ public:
 // SimpleStreamProfile: Wrapper that can convert to SimpleVideoStreamProfile
 class SimpleStreamProfile {
 public:
-  // All fake profiles are video profiles.
-  template <typename T> bool is() const { return true; }
+  // Fake profiles are video profiles unless is_video_ is cleared, which
+  // models a motion (IMU) profile. Casting one of those is a test failure.
+  template <typename T> bool is() const { return is_video_; }
 
   template <typename T> T as() const {
+    if (not is_video_) {
+      throw std::runtime_error("motion profile cast to a video profile");
+    }
     T video{format_, width_, height_, fps_, stream_index_};
     video.stream_type_ = stream_type_;
     return video;
   }
 
   rs2_stream stream_type_ = RS2_STREAM_ANY;
+  bool is_video_ = true;
 
   rs2_format format_;
   int width_;
@@ -1660,6 +1665,86 @@ TEST_F(DeviceTest, CreateSingleSensorConfig_D415IgnoresInfraredRGB8) {
                                SimpleVideoStreamProfile, RsResourceConfig>(
           mock_device, viam_config, logger);
 
+  EXPECT_NE(result, nullptr);
+}
+
+// D435i topology: a motion module sits next to the stereo and RGB sensors
+// and its accel/gyro profiles are not video profiles. They must be skipped,
+// never cast.
+static std::shared_ptr<SimpleDevice> makeD435iDevice() {
+  auto device = std::make_shared<SimpleDevice>();
+  SimpleSensor stereo;
+  stereo.set_sensor_type(false, true);
+  SimpleSensor rgb;
+  rgb.set_sensor_type(true, false);
+  SimpleSensor motion;
+  motion.set_sensor_type(false, false);
+  for (auto *s : {&stereo, &rgb, &motion}) {
+    EXPECT_CALL(*s->mock(), supports(_))
+        .Times(::testing::AnyNumber())
+        .WillRepeatedly(Return(false));
+  }
+
+  SimpleStreamProfile depth;
+  depth.format_ = RS2_FORMAT_Z16;
+  depth.width_ = 640;
+  depth.height_ = 480;
+  depth.fps_ = 30;
+  depth.stream_index_ = 0;
+  SimpleStreamProfile color = depth;
+  color.format_ = RS2_FORMAT_RGB8;
+  SimpleStreamProfile accel;
+  accel.format_ = RS2_FORMAT_MOTION_XYZ32F;
+  accel.stream_type_ = RS2_STREAM_ACCEL;
+  accel.is_video_ = false;
+  accel.width_ = accel.height_ = 0;
+  accel.fps_ = 250;
+  accel.stream_index_ = 0;
+  SimpleStreamProfile gyro = accel;
+  gyro.stream_type_ = RS2_STREAM_GYRO;
+
+  // Motion module first so its profiles are reached before any match.
+  motion.set_stream_profiles({accel, gyro});
+  stereo.set_stream_profiles({depth});
+  rgb.set_stream_profiles({color});
+  device->set_sensors({motion, stereo, rgb});
+  return device;
+}
+
+TEST_F(DeviceTest, CreateSwD2CAlignConfig_D435iSkipsMotionProfiles) {
+  test_utils::LogCaptureFixture log_capture;
+  viam::sdk::LogSource logger;
+
+  RsResourceConfig viam_config("d435i_serial", "test_camera",
+                               {realsense::sensors::SensorType::color,
+                                realsense::sensors::SensorType::depth},
+                               std::optional<int>{640},
+                               std::optional<int>{480});
+
+  std::shared_ptr<SimpleConfig> result;
+  EXPECT_NO_THROW((result = createSwD2CAlignConfig<
+                       SimpleDevice, SimpleConfig, rs2::color_sensor,
+                       rs2::depth_sensor, SimpleVideoStreamProfile,
+                       RsResourceConfig>(makeD435iDevice(), viam_config,
+                                         logger)));
+  EXPECT_NE(result, nullptr);
+}
+
+TEST_F(DeviceTest, CreateSingleSensorConfig_D435iSkipsMotionProfiles) {
+  test_utils::LogCaptureFixture log_capture;
+  viam::sdk::LogSource logger;
+
+  RsResourceConfig viam_config(
+      "d435i_serial", "test_camera", {realsense::sensors::SensorType::depth},
+      std::optional<int>{640}, std::optional<int>{480});
+
+  std::shared_ptr<SimpleConfig> result;
+  EXPECT_NO_THROW(
+      (result = createSingleSensorConfig<SimpleDevice, SimpleConfig,
+                                         rs2::depth_sensor,
+                                         SimpleVideoStreamProfile,
+                                         RsResourceConfig>(
+           makeD435iDevice(), viam_config, logger)));
   EXPECT_NE(result, nullptr);
 }
 
