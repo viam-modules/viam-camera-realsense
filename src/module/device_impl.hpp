@@ -2,6 +2,7 @@
 
 #include "sensors.hpp"
 #include "time.hpp"
+#include "usb.hpp"
 #include "utils.hpp"
 
 #include <array>
@@ -39,7 +40,7 @@ void enableGlobalTimestamp(SensorT &sensor, viam::sdk::LogSource &logger) {
           << "[enableGlobalTimestamp] Enabled Global Timestamp for sensor: "
           << sensors::sensor_type_to_string(sensor_type, logger);
     } catch (const std::exception &e) {
-      VIAM_DEVICE_LOG(logger, error)
+      VIAM_DEVICE_LOG(logger, warn)
           << "[enableGlobalTimestamp] Failed to enable Global Timestamp: "
           << e.what();
     }
@@ -256,15 +257,29 @@ void printDeviceInfo(DeviceT const &dev, viam::sdk::LogSource &logger) {
     }
     VIAM_DEVICE_LOG(logger, info) << info.str();
 
-    // Warn about USB 2.x connections — depth streaming requires USB 3.x
-    if (dev.supports(RS2_CAMERA_INFO_USB_TYPE_DESCRIPTOR)) {
-      std::string usb_type = dev.get_info(RS2_CAMERA_INFO_USB_TYPE_DESCRIPTOR);
-      if (!usb_type.empty() && usb_type[0] != '3') {
+    // USB connection diagnostics — depth streaming requires USB 3.x. A USB 3
+    // camera plugged into a USB 2 port or through a USB 2 cable enumerates as
+    // "2.1", the most common cause of missing depth frames in the field.
+    if (auto usb = getUsbConnectionType(dev)) {
+      switch (usb->first) {
+      case UsbConnectionType::usb2:
         VIAM_DEVICE_LOG(logger, warn)
-            << "[printDeviceInfo] Device is connected via USB " << usb_type
+            << "[printDeviceInfo] Device is connected via USB " << usb->second
             << ". USB 3.x is recommended for depth streaming. "
                "Depth frames may be unavailable or unreliable at USB 2.x "
-               "speeds.";
+               "speeds. Check that the camera is plugged into a USB 3 port "
+               "using a USB 3 cable, with no USB 2 hub in between.";
+        break;
+      case UsbConnectionType::usb3:
+        VIAM_DEVICE_LOG(logger, info)
+            << "[printDeviceInfo] Device is connected via USB " << usb->second
+            << ". Full resolution and frame rate options are available.";
+        break;
+      case UsbConnectionType::unknown:
+        VIAM_DEVICE_LOG(logger, debug)
+            << "[printDeviceInfo] USB type descriptor not recognized: \""
+            << usb->second << "\". Cannot verify USB 3 connection.";
+        break;
       }
     }
 
@@ -304,10 +319,9 @@ void printDeviceInfo(DeviceT const &dev, viam::sdk::LogSource &logger) {
 /********************** CALLBACKS ************************/
 
 template <typename FrameT, typename FrameSetT, typename ViamConfigT>
-void frameCallback(
-    FrameT const &frame, std::uint64_t const maxFrameAgeMs,
-    std::shared_ptr<boost::synchronized_value<FrameSetT>> &frame_set_,
-    ViamConfigT const &viamConfig) {
+void frameCallback(FrameT const &frame, std::uint64_t const maxFrameAgeMs,
+                   boost::synchronized_value<FrameSetT> &frame_set_,
+                   ViamConfigT const &viamConfig) {
   // With callbacks, all synchronized stream will arrive in a single
   // frameset
   int expected_frame_count = viamConfig.sensors.size();
@@ -319,10 +333,6 @@ void frameCallback(
     return;
   }
 
-  // Align the frameset if align-to-color is enabled (which it is by default in
-  // our config)
-  // auto frameset = align ? align->process(initial_frameset) :
-  // initial_frameset;
   auto frameset = initial_frameset;
 
   double nowMs = time::getNowMs();
@@ -367,7 +377,9 @@ void frameCallback(
     }
   }
 
-  frame_set_ = std::make_shared<boost::synchronized_value<FrameSetT>>(frameset);
+  // Publish under the synchronized_value's lock; get_images/get_point_cloud/
+  // watchdog read it concurrently through the same lock.
+  frame_set_ = frameset;
 }
 
 /************************ STREAM PROFILES ************************/
@@ -550,7 +562,7 @@ template <typename DeviceT, typename ConfigT, typename ColorSensorT,
 std::shared_ptr<ConfigT> createConfig(std::shared_ptr<DeviceT> device,
                                       ViamConfigT const &viamConfig,
                                       viam::sdk::LogSource &logger) {
-  std::shared_ptr<rs2::config> config = nullptr;
+  std::shared_ptr<ConfigT> config = nullptr;
 
   if (utils::contains(sensors::SensorType::color, viamConfig.sensors) and
       utils::contains(sensors::SensorType::depth, viamConfig.sensors)) {
@@ -586,11 +598,18 @@ std::shared_ptr<ConfigT> createConfig(std::shared_ptr<DeviceT> device,
   }
   // We are not currently supporting only depth sensor
   if (config == nullptr) {
-    VIAM_DEVICE_LOG(logger, error)
-        << "[createConfig] Current device configuration not "
-           "supported";
-    throw std::runtime_error(
-        "Current device configuration not supported, check device logs");
+    std::string error_message = "Current device configuration not supported";
+    // USB 2 removes most resolution/frame-rate profiles, so a config that
+    // works on USB 3 can fail to match here — point the user at the cable.
+    auto usb = getUsbConnectionType(*device);
+    if (usb and usb->first == UsbConnectionType::usb2) {
+      error_message +=
+          ": device is connected via USB " + usb->second +
+          ", which limits the available resolutions and frame rates. Try a "
+          "USB 3 port and cable, or lower the configured resolution";
+    }
+    VIAM_DEVICE_LOG(logger, error) << "[createConfig] " << error_message;
+    throw std::runtime_error(error_message + ", check device logs");
   }
 
   return config;
@@ -712,19 +731,17 @@ createDevice(std::string const &serial_number, std::shared_ptr<DeviceT> dev,
 
 /********************** STREAMING LIFECYCLE ************************/
 template <typename ViamDeviceT, typename FrameSetT, typename ViamConfigT>
-void startDevice(
-    std::string const &serialNumber,
-    std::shared_ptr<boost::synchronized_value<ViamDeviceT>> dev,
-    std::shared_ptr<boost::synchronized_value<FrameSetT>> &frameSetStorage,
-    std::uint64_t const maxFrameAgeMs, ViamConfigT const &viamConfig,
-    viam::sdk::LogSource &logger) {
+void startDevice(std::string const &serialNumber,
+                 std::shared_ptr<boost::synchronized_value<ViamDeviceT>> dev,
+                 boost::synchronized_value<FrameSetT> &frameSetStorage,
+                 std::uint64_t const maxFrameAgeMs,
+                 ViamConfigT const &viamConfig, viam::sdk::LogSource &logger) {
   VIAM_DEVICE_LOG(logger, info)
       << "[startDevice] starting device " << serialNumber;
   if (not dev) {
     std::ostringstream buffer;
     buffer << "[startDevice] unable to start device " << serialNumber
-           << " since "
-           << "viam device wrapper does not exist";
+           << " since " << "viam device wrapper does not exist";
     throw std::runtime_error(buffer.str());
   }
   { // Begin scope for dev_ptr lock

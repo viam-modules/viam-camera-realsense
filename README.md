@@ -43,7 +43,7 @@ The following attributes are available for `viam:camera:realsense` cameras:
 
 | Name | Type | Inclusion | Description |
 | ---- | ---- | --------- | ----------- |
-| `sensors` | list | Optional | The RealSense data streams you want your robot to sense from. A list containing the strings `color` and/or `depth`. List order does not affect `get_properties`: it returns color intrinsics whenever `color` is configured (depth intrinsics otherwise) and always anchors `extrinsic_parameters` to the depth left imager — see [Frame origin and `extrinsic_parameters`](#frame-origin-and-extrinsic_parameters). Use [`GetImages`](https://docs.viam.com/components/camera/#getimages) to retrieve images from all listed sensors simultaneously. Defaults to `["color", "depth"]` if omitted. |
+| `sensors` | list | Optional | The RealSense data streams you want your robot to sense from. A list containing the strings `color` and/or `depth`. List order does not affect `get_properties`: it returns color intrinsics whenever `color` is configured (depth intrinsics otherwise), and `extrinsic_parameters` is always identity — see [Frame origin and `extrinsic_parameters`](#frame-origin-and-extrinsic_parameters). Use [`GetImages`](https://docs.viam.com/components/camera/#getimages) to retrieve images from all listed sensors simultaneously. Defaults to `["color", "depth"]` if omitted. |
 | `width_px` | int | Optional | The width of the output images in pixels. If the RealSense cannot produce the requested resolution, the component will fail to be built. |
 | `height_px` | int | Optional | The height of the output images in pixels. If the RealSense cannot produce the requested resolution, the component will fail to be built. |
 | `serial_number` | string | Optional | The serial number of the specific RealSense camera to use. To find your camera's serial number, the serial number of each plugged-in and available RealSense camera will be logged on module startup. You can also find device information using the [RealSense SDK directly](https://github.com/IntelRealSense/librealsense/blob/master/tools/enumerate-devices/readme.md). If this field is omitted or is an empty string, the module will use the first RealSense camera it detects. |
@@ -91,35 +91,27 @@ The following methods of the Viam camera API are supported:
 
 #### Frame origin and `extrinsic_parameters`
 
-The RealSense D4xx series has multiple imagers at slightly different positions on the device. The **camera frame origin is anchored at the depth left imager** for `extrinsic_parameters`.
+The RealSense D4xx series has multiple imagers at slightly different positions on the device. The **camera frame origin is the color (RGB) sensor** whenever `color` is configured, and the depth left imager otherwise.
 
-> **Note:** the bounding-box geometries returned by `get_geometries` are anchored at the **color (RGB) sensor**, not the depth left imager, since `get_properties` reports color intrinsics and the poses callers derive from the images are in the color frame. This differs from the `extrinsic_parameters` reference frame described below, and from the `GetPointCloud` output (which is in the depth frame). If you compose geometries and point clouds in the same frame, account for the ~14.7 mm (D435/D435i) color→depth baseline. The D405 has no dedicated RGB sensor — its color stream comes from the depth left imager — so on that model the color and depth frames share an origin and the baseline is ~0.
+On the D405 there is no dedicated RGB sensor: the color stream is served by the depth left imager, so the color and depth frames share an origin.
 
-`get_properties` returns color intrinsics whenever `color` is configured (depth intrinsics otherwise), regardless of `sensors` list order. `extrinsic_parameters` is always the transform from the intrinsics sensor's frame to the depth left imager (the camera reference frame). With the default `["color", "depth"]` config this is the color→depth transform; when only depth is configured — or only one sensor is configured — extrinsics are identity (zero translation).
+Everything this module reports lives in that single frame:
+
+- `get_properties` returns that sensor's intrinsics — color when configured, depth otherwise — regardless of `sensors` list order.
+- `GetPointCloud` emits its vertices in the same frame: depth is registered to the color frame with `rs2::align` before it is deprojected.
+- `get_geometries` anchors its bounding box at the color sensor.
+
+Because the point cloud and the reported intrinsics already share a frame, **`extrinsic_parameters` is identity**.
 
 | Field | Contents |
 | ----- | -------- |
 | `intrinsic_parameters` | `fx`, `fy`, `ppx`, `ppy` for the color sensor when configured, otherwise depth. |
-| `extrinsic_parameters.translation` | Transform from the intrinsics sensor's frame to the depth left imager (camera reference frame), in millimeters. Approximately `{-14.7, 0, 0}` mm for D435/D435i when color is configured (color→depth direction); ~identity on the D405 (color is served by the left imager); identity when only depth is configured. |
+| `extrinsic_parameters.translation` | Zero. The point cloud is already registered to the frame the intrinsics describe. |
 | `extrinsic_parameters.orientation` | Identity — the sub-degree rotation between depth and color is treated as zero. |
 
-With the default config (`["color", "depth"]`), if you derive a pose from color-stream intrinsics (e.g. an AprilTag detector or any PnP solver), the resulting pose is in the **color sensor frame**. To express it in the camera reference frame — which is what Viam composes against other components and the world frame — add `extrinsic_parameters.translation`:
+Project a point cloud vertex straight through `intrinsic_parameters`; do not apply an extrinsic offset first. Likewise, a pose you derive from the color stream (e.g. an AprilTag detector or any PnP solver) is already in the camera frame that Viam composes against the world frame and other components — no correction needed.
 
-```python
-props = await camera.get_properties()
-ox = props.extrinsic_parameters.translation.x  # mm
-oy = props.extrinsic_parameters.translation.y  # mm
-oz = props.extrinsic_parameters.translation.z  # mm
-
-# pose_t is the detector's translation output in meters, in the color frame.
-pose_in_camera_frame_mm = (
-    pose_t[0] * 1000 + ox,
-    pose_t[1] * 1000 + oy,
-    pose_t[2] * 1000 + oz,
-)
-```
-
-Skipping this step produces an offset in X equal to the color-to-depth baseline (roughly 15 mm on D435/D435i), visible as soon as the camera frame is composed against the world frame or other components.
+> **Upgrading from 0.22.4:** that release registered the point cloud to the color frame but still reported the ~15 mm color→depth baseline in `extrinsic_parameters.translation`. Consumers that subtract the translation before projecting — including the RDK's `camera.Properties.PointToPixel` — re-applied a baseline `rs2::align` had already removed, shifting every projected point horizontally by `fx · T / Z` (about 22 px at 0.63 m on a D435). If you added `extrinsic_parameters.translation` to color-derived poses to work around this, remove that step.
 
 #### `GetImages` source names
 
@@ -389,7 +381,7 @@ Support for specific hardware is known for the following devices. The table is n
 
 D405 support is implemented (the module accounts for its single-sensor design, where the color stream is served by the depth left imager, and its 0.1 mm default depth units) but has not yet been validated on the platforms above.
 
-(1) macOS support is experimental and based on [v2.57.6 (Beta)](https://github.com/realsenseai/librealsense/releases/tag/v2.57.6) from RealSense. May have stability issues. Firmware updates are not supported on macOS.
+(1) macOS support is experimental. The module has to run as root (see [macOS Distribution Recommendation](#macos-distribution-recommendation)). Firmware updates are not supported on macOS.
 
 ## Linux distribution recommendation
 
@@ -410,11 +402,24 @@ You can also look at the official RealSense troubleshooting guide [here](https:/
 
 The module takes advantage of faster USB ports. Use the (blue) USB 3.0 port on the Raspberry Pi for faster streaming and access to more resolution options.
 
+#### How to tell if you're on USB 2
+
+A USB 3 camera falls back to USB 2 when plugged into a USB 2 port, or into a USB 3 port with a USB 2 cable or hub. The module still runs on USB 2, but fewer resolutions and frame rates are available and depth streaming may be unreliable. At startup the module logs the detected connection:
+
+- `Device is connected via USB 3.2. Full resolution and frame rate options are available.`
+- `Device is connected via USB 2.1. USB 3.x is recommended for depth streaming...` (warning)
+
+The module only fails to start if the configured resolution is not available over the current connection. In that case the `Current device configuration not supported` error will mention USB 2. Fix the connection (USB 3 port and cable, no USB 2 hub) or lower the configured `width`/`height`.
+
 ## macOS Distribution Recommendation
 
-macOS support is based on [v2.57.6 (Beta)](https://github.com/realsenseai/librealsense/releases/tag/v2.57.6) from RealSense, and may have stability issues given its beta state.
+macOS support is experimental. Binaries are built for Apple silicon on macOS 14 (Sonoma) or newer against the same librealsense the Linux builds use.
 
-**Note**: Firmware updates are not currently supported on macOS.
+The module must run as root, so viam-server has to be started with `sudo` (or installed as a system LaunchDaemon, which runs as root). macOS attaches its own UVC camera driver to every RealSense interface, and taking the camera away from that driver is a privileged operation. Our librealsense build (see the vendored recipe's `2.57.7-0002-macos-capture-once.patch`) takes the camera away from the macOS driver once, on first use, and keeps it for as long as the module runs. Stock librealsense hands it back after every sensor power cycle, which makes macOS re-enumerate the camera several times during startup, and the camera comes up only sporadically. While the module runs the camera is not available to other macOS applications; it is released when the module exits.
+
+Known limitations on macOS:
+- Firmware updates are not supported.
+- Calling the discovery service, or changing depth options with `DoCommand`, while a camera on the same module is streaming can fail: macOS allows one open per USB interface per process, and the streaming pipeline holds it.
 
 
 ### Troubleshooting
@@ -425,23 +430,92 @@ If you see errors like `[serve] Realsense module is not running as root`:
 
 ## Building the module
 
-### Setup
+Builds use [Conan](https://conan.io) for dependencies and CMake for everything
+else. Get `conan` (2.x) on your `PATH` however you prefer (`pipx install conan`,
+a venv, `brew install conan`), then make sure a default profile and the viam
+remote exist:
+
 ```
-make setup
-```
-### Build the module tarball
-```
-make module.tar.gz
+conan profile detect
+conan remote add viamconan https://viam.jfrog.io/artifactory/api/conan/viamconan --index 0
 ```
 
-### Test the module
+`./bin/setup.sh` does all of the above for you (system packages included), using
+a `./venv` virtualenv for conan; activate it (or prefix `PATH=$PWD/venv/bin:$PATH`)
+before running the commands below.
+
+On macOS, conan commands take the checked-in toolchain profile
+(`-pr:a ./etc/conan/macos.profile`) so settings match CI. On Linux, build inside
+the `ghcr.io/viamrobotics/cpp-sdk-conan-ubuntu:jammy` image, whose baked
+`default` profile is the toolchain of record — no extra flag needed.
+
+### Build the module tarball
 ```
-make test
+./bin/build.sh
+```
+
+### Build and test
+Tests are off by default. Pass `-o "&:with_tests=True"` once, on `conan install`;
+it is baked into the generated CMake presets, so the build and test steps below
+don't need it repeated.
+
+```
+conan install . -o "&:with_tests=True" --build=missing -pr:a ./etc/conan/macos.profile
+cmake --preset conan-release
+cmake --build --preset conan-release
+ctest --test-dir build/Release --output-on-failure
+```
+
+### Vendored conan recipes
+Our version of `librealsense` is forked from a conancenter recipe; this should
+get picked up automatically when you add the `viamconan` remote. The recipe is in
+[`/etc/conan/recipes/librealsense`](etc/conan/recipes/librealsense), and the
+export script is [`bin/export-recipes.sh`](bin/export-recipes.sh). These are the
+contact points for version bumps and/or recipe updates. If it changed, do
+
+```
+./bin/export-recipes.sh
+conan lock remove --requires="librealsense/*" --lockfile=conan.lock --lockfile-out=conan.lock
+conan lock add --requires="librealsense/<version>#<rrev printed by export>" --lockfile=conan.lock --lockfile-out=conan.lock
+```
+
+Push the PR (which will trigger CI), then run the
+`Publish conan packages` workflow on the branch to upload the new revision.
+
+### Integration tests
+`test/integration_tests.cpp` drives the module end to end (device lifecycle,
+`rs2::pipeline`, alignment, point cloud, encoders) against a librealsense
+software device, so no camera is needed. They run as part of `ctest` above and
+carry the ctest label `integration`:
+
+```
+./bin/integration-tests.sh              # build, then ctest -L integration
+./bin/integration-tests.sh -R PointCloud  # extra args go to ctest
+ctest --test-dir build/Release -LE integration   # unit tests only
+```
+
+In CI they are a separate step of the Test workflow on both Linux legs;
+`workflow_dispatch` takes a `tests` input (`all`, `unit`, `integration`).
+
+### Coverage
+Reuses the `conan install` from above; only the configure step changes. The
+`coverage` target reports on whatever `ctest` ran before it.
+
+```
+cmake --preset conan-release -DVIAM_REALSENSE_ENABLE_COVERAGE=ON
+cmake --build --preset conan-release
+ctest --test-dir build/Release --output-on-failure
+cmake --build --preset conan-release --target coverage
+```
+
+### Lint
+```
+./bin/lint.sh
 ```
 
 ### Clean up
 ```
-make clean
+rm -rf build module.tar.gz
 ```
 
 ## Using within a Frame System

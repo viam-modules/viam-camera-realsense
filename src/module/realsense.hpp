@@ -208,9 +208,8 @@ struct DeviceFunctions {
   std::function<void(
       std::string const &,
       std::shared_ptr<boost::synchronized_value<device::ViamRSDevice<>>> &,
-      std::shared_ptr<boost::synchronized_value<rs2::frameset>> &,
-      std::uint64_t, realsense::RsResourceConfig const &,
-      viam::sdk::LogSource &)>
+      boost::synchronized_value<rs2::frameset> &, std::uint64_t,
+      realsense::RsResourceConfig const &, viam::sdk::LogSource &)>
       startDevice;
   std::function<bool(std::shared_ptr<rs2::device>, std::string &current,
                      std::string &recommended)>
@@ -578,13 +577,15 @@ public:
         }
       }
 
-      if (not latest_frameset_) {
+      // get() copies the frameset under the synchronized_value's lock, so it
+      // is race-free wrt frameCallback's locked assignment.
+      auto fs = latest_frameset_.get();
+      if (not fs) {
         VIAM_RESOURCE_LOG(error) << "[get_images] no frameset available";
         throw std::runtime_error("no frameset available");
       }
       VIAM_RESOURCE_LOG(debug) << "[get_images] start";
       std::string serial_number = config_->serial_number;
-      auto fs = latest_frameset_->get();
 
       // Optionally align depth to color so that depth_np[v, u] and
       // color_np[v, u] refer to the same physical point. The IR/depth and
@@ -592,12 +593,29 @@ public:
       // have different FOVs, so without this step a 2D mask drawn on the
       // color image cannot be used directly to look up depth values. This
       // is opt-in to preserve the historical behavior of returning the raw
-      // unaligned streams.
-      if (config_->align_color_depth) {
-        // librealsense's align filter is stateful; keep one per thread to
-        // avoid reallocating internal buffers on every call.
-        static thread_local rs2::align align_to_color(RS2_STREAM_COLOR);
-        fs = align_to_color.process(fs);
+      // unaligned streams. Aligning only changes the depth frame, so a
+      // request that doesn't return depth skips it.
+      if (config_->align_color_depth and should_process_depth) {
+        // librealsense's align filter caches state keyed to the stream
+        // profiles it has seen and is not thread safe, so an aligner must
+        // never be shared across cameras (upstream guidance is one rs2::align
+        // per pipeline; see librealsense#10565). Use this device's own
+        // aligner under the device lock — it is created in createDevice and
+        // rebuilt on reconnect, which also drops caches that would otherwise
+        // go stale when the pipeline restarts. This mirrors how
+        // get_point_cloud uses the per-device point_cloud_filter.
+        if (not device_) {
+          VIAM_RESOURCE_LOG(error)
+              << "[get_images] no device available to align depth to color";
+          throw std::runtime_error(
+              "no device available to align depth to color");
+        }
+        auto my_dev = device_->synchronize();
+        if (not my_dev->align) {
+          throw std::runtime_error(
+              "device has no aligner to align depth to color");
+        }
+        fs = my_dev->align->process(fs);
       }
 
       std::vector<sensors::SensorType> sensors = config_->sensors;
@@ -711,12 +729,14 @@ public:
         VIAM_RESOURCE_LOG(error) << "[get_point_cloud] " << error_msg;
         throw std::runtime_error(error_msg);
       }
-      if (not latest_frameset_) {
+      // get() copies the frameset under the synchronized_value's lock, so it
+      // is race-free wrt frameCallback's locked assignment.
+      auto fs = latest_frameset_.get();
+      if (not fs) {
         VIAM_RESOURCE_LOG(error) << "[get_point_cloud] no frameset available";
         throw std::runtime_error("no frameset available");
       }
       VIAM_RESOURCE_LOG(debug) << "[get_point_cloud] start";
-      auto fs = latest_frameset_->get();
 
       double nowMs = time::getNowMs();
 
@@ -735,13 +755,11 @@ public:
       time::throwIfTooOld(nowMs, depth_frame.get_timestamp(), MAX_FRAME_AGE_MS,
                           "no recent depth frame: check USB connection");
 
-      if (color_frame.get_data() == nullptr or
-          color_frame.get_data_size() == 0) {
-        throw std::runtime_error("[get_image] color data is null");
+      if (color_frame.get_data() == nullptr) {
+        throw std::runtime_error("[get_point_cloud] color data is null");
       }
 
-      if (depth_frame.get_data() == nullptr or
-          depth_frame.get_data_size() == 0) {
+      if (depth_frame.get_data() == nullptr) {
         throw std::runtime_error("[get_point_cloud] depth data is null");
       }
 
@@ -787,9 +805,9 @@ public:
       }
       auto fillResp = [this](viam::sdk::Camera::properties &p,
                              rs2_intrinsics const &props,
-                             const rs2::stream_profile &stream,
-                             const rs2::stream_profile &ref_stream) {
+                             const rs2::stream_profile &reference_stream) {
         p.supports_pcd = true;
+        p.default_reference_frame = name();
         p.intrinsic_parameters.width_px = props.width;
         p.intrinsic_parameters.height_px = props.height;
         p.intrinsic_parameters.focal_x_px = props.fx;
@@ -797,9 +815,10 @@ public:
         p.intrinsic_parameters.center_x_px = props.ppx;
         p.intrinsic_parameters.center_y_px = props.ppy;
 
-        // Calculate extrinsics from stream to reference stream
+        // Identity: the point cloud is emitted in the same frame these
+        // intrinsics describe. See extrinsics::get_reported_extrinsics.
         p.extrinsic_parameters =
-            realsense::extrinsics::get_extrinsics(stream, ref_stream);
+            realsense::extrinsics::get_reported_extrinsics(reference_stream);
 
         switch (props.model) {
         case RS2_DISTORTION_BROWN_CONRADY:
@@ -878,21 +897,23 @@ public:
               << e.what();
         }
 
-        // The camera reference frame is always the depth left imager, matching
-        // get_geometries. Intrinsics come from color when configured (the
-        // stream most callers derive poses from), otherwise depth. Extrinsics
-        // are therefore intrinsics_stream -> depth, which is identity whenever
-        // depth is the intrinsics stream or only one sensor is configured.
-        const rs2::video_stream_profile &intrinsics_stream =
+        // The camera reference frame is the color imager when color is
+        // configured (the stream most callers derive poses from), otherwise
+        // depth. Everything this resource reports is expressed in that one
+        // frame: the intrinsics below, the point cloud get_point_cloud() emits
+        // (it aligns depth to color before deprojecting — see
+        // device::PointCloudFilter), and the box pose from get_geometries().
+        // Extrinsics are therefore identity; see
+        // extrinsics::get_reported_extrinsics for why publishing the real
+        // depth<->color baseline here double-corrects consumers.
+        const rs2::video_stream_profile &reference_stream =
             color_stream ? color_stream : depth_stream;
-        if (not intrinsics_stream) {
+        if (not reference_stream) {
           throw std::runtime_error(
               "neither color nor depth stream is available");
         }
-        const rs2::video_stream_profile &ref_stream =
-            depth_stream ? depth_stream : color_stream;
-        auto props = intrinsics_stream.get_intrinsics();
-        fillResp(response, props, intrinsics_stream, ref_stream);
+        auto props = reference_stream.get_intrinsics();
+        fillResp(response, props, reference_stream);
       } // End scope for my_dev lock
 
       VIAM_RESOURCE_LOG(debug) << "[get_properties] end";
@@ -915,7 +936,11 @@ public:
     // intrinsics and the images/derived poses callers work with are in the
     // color frame. Box dimensions and the depth-imager placement come from the
     // Intel RealSense D400-Series Datasheet (337029-005); the color sensor's
-    // position is then derived from the color->depth extrinsics.
+    // position is then derived from the color->depth extrinsics. Those are the
+    // physical baseline librealsense reports for the model, used here only to
+    // place the box at build time — not the identity extrinsics get_properties
+    // publishes (see extrinsics::get_reported_extrinsics). The poses below are
+    // constants; nothing here reads extrinsics at runtime.
     //   - Module dimensions: Table 3-43 (D415), Table 3-44 (D435/D435i).
     //   - The depth left imager is offset from the module centerline (the box
     //     center) per Table 4-15 (17.5 mm for D435/D435i, 20 mm for D415), on
@@ -1200,15 +1225,36 @@ public:
       }
     };
     auto recovery_check = [this]() { return is_recovery_mode_.get(); };
-    // Read latest_frameset_ on every poll — captures `this` so we always
-    // see the freshest shared_ptr value Realsense holds (frameCallback
-    // reassigns the pointer per frame). Empty frameset when none yet.
-    auto get_fs = [this]() -> rs2::frameset {
-      return latest_frameset_ ? latest_frameset_->get() : rs2::frameset{};
+    // deviceChangedCallback nulls device_ when the camera is removed. The
+    // watchdog checks this after recovery_check, so a DFU-mode device (which
+    // leaves device_ null too) reports recovery rather than absence.
+    auto device_absent = [this]() { return !device_; };
+    auto reattach = [this]() -> bool {
+      // do_command_mutex_ for the same reason restart_fn takes it: a firmware
+      // update rebuilds the device and must not race this. Then attach_mutex_,
+      // which is what deviceChangedCallback holds. Lock order is always
+      // do_command_mutex_ -> attach_mutex_, never the reverse.
+      std::lock_guard<std::mutex> guard(do_command_mutex_);
+      std::lock_guard<std::mutex> attach_guard(attach_mutex_);
+      if (device_) {
+        return true; // the device-change callback re-attached first
+      }
+      auto device_list = realsense_ctx_->query_devices();
+      if (device_list.size() == 0) {
+        return false;
+      }
+      // Re-enters start_watchdog() on success, which no-ops because watchdog_
+      // is already set (we are running on its thread).
+      return assign_and_initialize_device(device_list);
     };
+    // Read latest_frameset_ on every poll. get() copies under the
+    // synchronized_value's lock (race-free wrt frameCallback); returns an
+    // empty frameset until the first frame arrives.
+    auto get_fs = [this]() -> rs2::frameset { return latest_frameset_.get(); };
     watchdog_ = std::make_unique<watchdog::StaleFrameWatchdog<rs2::frameset>>(
         std::move(get_fs), std::move(recovery_check), std::move(restart_fn),
-        this->logger_);
+        this->logger_, watchdog::StaleFrameWatchdog<rs2::frameset>::Tunables{},
+        std::move(device_absent), std::move(reattach));
     VIAM_RESOURCE_LOG(info)
         << "[watchdog] constructed for serial " << config_->serial_number;
   }
@@ -1216,7 +1262,7 @@ public:
 private:
   boost::synchronized_value<RsResourceConfig> config_;
   std::shared_ptr<boost::synchronized_value<device::ViamRSDevice<>>> device_;
-  std::shared_ptr<boost::synchronized_value<rs2::frameset>> latest_frameset_;
+  boost::synchronized_value<rs2::frameset> latest_frameset_;
   std::shared_ptr<boost::synchronized_value<std::unordered_set<std::string>>>
       assigned_serials_;
   boost::synchronized_value<bool> physical_camera_assigned_;
@@ -1227,6 +1273,13 @@ private:
   // Mutex to serialize do_command calls and prevent concurrent execution
   // This is critical for long-running operations like firmware updates
   std::mutex do_command_mutex_;
+
+  // Guards device attach/detach so librealsense's device-change thread and the
+  // watchdog reattach path cannot both run assign_and_initialize_device for
+  // the same serial. Kept separate from do_command_mutex_ so the callback
+  // thread never blocks behind a multi-minute firmware update.
+  // Lock order: do_command_mutex_ before attach_mutex_, never the reverse.
+  std::mutex attach_mutex_;
 
   DeviceFunctions device_funcs_;
   std::shared_ptr<RealsenseContext<SynchronizedContextT>> realsense_ctx_;
@@ -1240,6 +1293,12 @@ private:
   void deviceChangedCallback(rs2::event_information &info) {
     std::cout << "[deviceChangedCallback] Device connection status changed"
               << std::endl;
+
+    // Serialize against the watchdog's reattach path — both call
+    // assign_and_initialize_device, and for an explicitly configured serial
+    // the assigned_serials_ check does not stop two threads claiming the same
+    // camera. See attach_mutex_ for the lock order.
+    std::lock_guard<std::mutex> attach_guard(attach_mutex_);
 
     try {
       std::string const required_serial_number = config_->serial_number;
@@ -1693,6 +1752,10 @@ private:
 
     return native_config;
   }
+
+public:
+  // The DeviceFunctions the module runs with. Public so tests can drive the
+  // real device lifecycle against a software device.
   static DeviceFunctions createDefaultDeviceFunctions() {
     return DeviceFunctions{
         .stopDevice =
@@ -1726,8 +1789,7 @@ private:
             [](const std::string &serial,
                std::shared_ptr<
                    boost::synchronized_value<device::ViamRSDevice<>>> &device,
-               std::shared_ptr<boost::synchronized_value<rs2::frameset>>
-                   &latest_frameset,
+               boost::synchronized_value<rs2::frameset> &latest_frameset,
                std::uint64_t maxFrameSetFrameMs,
                realsense::RsResourceConfig const &viamConfig,
                viam::sdk::LogSource &logger) {

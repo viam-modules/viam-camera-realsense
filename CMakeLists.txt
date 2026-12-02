@@ -12,12 +12,32 @@ include(cmake/simd_flags.cmake)
 
 option(VIAM_REALSENSE_ENABLE_TESTS "Enable unit tests" OFF)
 option(VIAM_REALSENSE_ENABLE_COVERAGE "Enable code coverage" OFF)
+option(VIAM_REALSENSE_ENABLE_ASAN "Enable ASAN/UBSan" OFF)
+
+# ASAN + UBSan build of the module library and the gtest suite. Dependencies
+# stay un-instrumented (prebuilt conan binaries); only our code is sanitized.
+if(VIAM_REALSENSE_ENABLE_ASAN)
+    add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -O1 -g)
+    add_link_options(-fsanitize=address,undefined)
+endif()
 
 if(VIAM_REALSENSE_ENABLE_COVERAGE)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         add_compile_options(--coverage -O0 -g)
         add_link_options(--coverage)
     endif()
+
+    # Runs lcov over the .gcda files of a prior ctest run. It does not run the
+    # tests itself, so CI can run the suites as separate steps. Build the `all`
+    # target and run ctest first.
+    find_program(LCOV_EXECUTABLE lcov REQUIRED)
+    add_custom_target(coverage
+        COMMAND ${LCOV_EXECUTABLE} --capture --directory . --output-file coverage.info
+        COMMAND ${LCOV_EXECUTABLE} --remove coverage.info /usr/* */test/* */_deps/* */.conan2/* --output-file coverage.info
+        COMMAND ${LCOV_EXECUTABLE} --list coverage.info
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+        VERBATIM
+    )
 endif()
 
 if (APPLE)
@@ -61,13 +81,17 @@ target_link_libraries(viamrealsense
 add_executable(viam-camera-realsense src/module/main.cpp)
 target_link_libraries(viam-camera-realsense PRIVATE viamrealsense)
 
-install(TARGETS 
-    viamrealsense 
-    viam-camera-realsense 
-    DESTINATION .)
+install(TARGETS viam-camera-realsense DESTINATION .)
 install(FILES meta.json 99-realsense-libusb.rules DESTINATION .)
 install(PROGRAMS first_run.sh install_udev_rules.sh DESTINATION .)
 
+# `cmake --build <dir> --target package` assembles module.tar.gz from the
+# install rules above.
+set(CPACK_PACKAGE_NAME "viam-camera-realsense")
+set(CPACK_PACKAGE_FILE_NAME "module")
+set(CPACK_GENERATOR "TGZ")
+set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY 0)
+include(CPack)
 
 if (VIAM_REALSENSE_ENABLE_TESTS)
     enable_testing()
