@@ -155,18 +155,20 @@ void disableAutoExposurePriority(SensorT &sensor,
   // temporal alignment with depth (causes 5-20ms timestamp drift).
   // Tradeoff: slightly worse exposure in changing light conditions,
   // but tight temporal sync (mostly <5ms) between color and depth.
-  if (sensor.supports(RS2_OPTION_AUTO_EXPOSURE_PRIORITY)) {
-    try {
+  // supports() can throw too, so it stays inside the try: a failure here
+  // must not abort config creation.
+  try {
+    if (sensor.supports(RS2_OPTION_AUTO_EXPOSURE_PRIORITY)) {
       // Disable auto-exposure priority to ensure constant FPS
       sensor.set_option(RS2_OPTION_AUTO_EXPOSURE_PRIORITY, 0.0);
       VIAM_DEVICE_LOG(logger, info)
           << "[disableAutoExposurePriority] Disabled Auto-Exposure Priority "
              "(constant FPS) for color sensor";
-    } catch (const std::exception &e) {
-      VIAM_DEVICE_LOG(logger, warn) << "[disableAutoExposurePriority] Failed "
-                                       "to disable Auto-Exposure Priority: "
-                                    << e.what();
     }
+  } catch (const std::exception &e) {
+    VIAM_DEVICE_LOG(logger, warn) << "[disableAutoExposurePriority] Failed "
+                                     "to disable Auto-Exposure Priority: "
+                                  << e.what();
   }
 }
 

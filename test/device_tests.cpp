@@ -1238,6 +1238,27 @@ TEST_F(DeviceTest, DisableAutoExposurePriority_SetOptionFails_LogsWarning) {
               ::testing::HasSubstr("Option not supported"));
 }
 
+TEST_F(DeviceTest, DisableAutoExposurePriority_SupportsThrows_LogsWarning) {
+  test_utils::LogCaptureFixture log_capture;
+  viam::sdk::LogSource logger;
+
+  MockSensor mock_sensor;
+  mock_sensor.set_sensor_type(true, false); // Color sensor
+
+  // The supports() query itself fails (e.g. the device dropped off the bus)
+  EXPECT_CALL(mock_sensor, supports(RS2_OPTION_AUTO_EXPOSURE_PRIORITY))
+      .WillOnce(::testing::Throw(std::runtime_error("device disconnected")));
+  EXPECT_CALL(mock_sensor, set_option(_, _)).Times(0);
+
+  // Must not propagate: this would otherwise abort config creation.
+  EXPECT_NO_THROW(disableAutoExposurePriority(mock_sensor, logger));
+
+  auto warning_logs = log_capture.get_warning_logs();
+  ASSERT_EQ(warning_logs.size(), 1);
+  EXPECT_THAT(warning_logs[0].message,
+              ::testing::HasSubstr("device disconnected"));
+}
+
 TEST_F(DeviceTest,
        CreateSingleSensorConfig_ActualCall_OnlyEnablesGlobalTimestamp) {
   test_utils::LogCaptureFixture log_capture;
