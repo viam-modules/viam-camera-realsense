@@ -443,8 +443,8 @@ createSingleSensorConfig(std::shared_ptr<DeviceT> dev,
   auto sensors = dev->query_sensors();
 
   // Select by stream type and format rather than by sensor extension type:
-  // on most D400 cameras color and depth come from dedicated sensors, but on the
-  // D405 the single stereo sensor serves both streams and does not cast to
+  // on most D400 cameras color and depth come from dedicated sensors, but on
+  // the D405 the single stereo sensor serves both streams and does not cast to
   // rs2::color_sensor.
   for (auto &s : sensors) {
     auto profiles = s.get_stream_profiles();
@@ -499,9 +499,9 @@ std::shared_ptr<ConfigT> createSwD2CAlignConfig(std::shared_ptr<DeviceT> dev,
   // Query all sensors for the device
   auto sensors = dev->query_sensors();
 
-  // Collect color and depth profiles by stream type and format from every sensor
-  // rather than looking for a dedicated color sensor and a dedicated depth
-  // sensor: on the D405 the single stereo sensor serves both streams and
+  // Collect color and depth profiles by stream type and format from every
+  // sensor rather than looking for a dedicated color sensor and a dedicated
+  // depth sensor: on the D405 the single stereo sensor serves both streams and
   // does not cast to rs2::color_sensor.
   using SensorVectorT = decltype(sensors);
   using ProfileVectorT =

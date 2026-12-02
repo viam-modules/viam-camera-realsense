@@ -1722,11 +1722,12 @@ TEST_F(DeviceTest, CreateSwD2CAlignConfig_D435iSkipsMotionProfiles) {
                                std::optional<int>{480});
 
   std::shared_ptr<SimpleConfig> result;
-  EXPECT_NO_THROW((result = createSwD2CAlignConfig<
-                       SimpleDevice, SimpleConfig, rs2::color_sensor,
-                       rs2::depth_sensor, SimpleVideoStreamProfile,
-                       RsResourceConfig>(makeD435iDevice(), viam_config,
-                                         logger)));
+  EXPECT_NO_THROW(
+      (result =
+           createSwD2CAlignConfig<SimpleDevice, SimpleConfig, rs2::color_sensor,
+                                  rs2::depth_sensor, SimpleVideoStreamProfile,
+                                  RsResourceConfig>(makeD435iDevice(),
+                                                    viam_config, logger)));
   EXPECT_NE(result, nullptr);
 }
 
@@ -1739,12 +1740,10 @@ TEST_F(DeviceTest, CreateSingleSensorConfig_D435iSkipsMotionProfiles) {
       std::optional<int>{640}, std::optional<int>{480});
 
   std::shared_ptr<SimpleConfig> result;
-  EXPECT_NO_THROW(
-      (result = createSingleSensorConfig<SimpleDevice, SimpleConfig,
-                                         rs2::depth_sensor,
-                                         SimpleVideoStreamProfile,
-                                         RsResourceConfig>(
-           makeD435iDevice(), viam_config, logger)));
+  EXPECT_NO_THROW((result = createSingleSensorConfig<
+                       SimpleDevice, SimpleConfig, rs2::depth_sensor,
+                       SimpleVideoStreamProfile, RsResourceConfig>(
+                       makeD435iDevice(), viam_config, logger)));
   EXPECT_NE(result, nullptr);
 }
 
@@ -1773,27 +1772,25 @@ TEST_F(DeviceTest, CreateSingleSensorConfig_HeightOnly_FiltersByHeight) {
   color_sensor.set_stream_profiles({hd, vga});
   mock_device->set_sensors({color_sensor});
 
-  RsResourceConfig viam_config(
-      "test_serial", "test_camera", {realsense::sensors::SensorType::color},
-      std::nullopt, std::optional<int>{480});
+  RsResourceConfig viam_config("test_serial", "test_camera",
+                               {realsense::sensors::SensorType::color},
+                               std::nullopt, std::optional<int>{480});
 
   // No profile has height 500, so nothing may be enabled.
-  RsResourceConfig no_match_config(
-      "test_serial", "test_camera", {realsense::sensors::SensorType::color},
-      std::nullopt, std::optional<int>{500});
+  RsResourceConfig no_match_config("test_serial", "test_camera",
+                                   {realsense::sensors::SensorType::color},
+                                   std::nullopt, std::optional<int>{500});
 
-  EXPECT_NE((createSingleSensorConfig<SimpleDevice, SimpleConfig,
-                                      rs2::color_sensor,
-                                      SimpleVideoStreamProfile,
-                                      RsResourceConfig>(mock_device,
-                                                        viam_config, logger)),
-            nullptr);
-  EXPECT_EQ((createSingleSensorConfig<SimpleDevice, SimpleConfig,
-                                      rs2::color_sensor,
-                                      SimpleVideoStreamProfile,
-                                      RsResourceConfig>(
-                mock_device, no_match_config, logger)),
-            nullptr)
+  EXPECT_NE(
+      (createSingleSensorConfig<SimpleDevice, SimpleConfig, rs2::color_sensor,
+                                SimpleVideoStreamProfile, RsResourceConfig>(
+          mock_device, viam_config, logger)),
+      nullptr);
+  EXPECT_EQ(
+      (createSingleSensorConfig<SimpleDevice, SimpleConfig, rs2::color_sensor,
+                                SimpleVideoStreamProfile, RsResourceConfig>(
+          mock_device, no_match_config, logger)),
+      nullptr)
       << "A height no profile offers must not match when width is unset";
 }
 
