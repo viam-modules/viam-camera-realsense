@@ -414,6 +414,16 @@ public:
   static constexpr rs2_format format_type = RS2_FORMAT_Z16;
 };
 
+// True when a video profile carries the stream SensorT stands for. Both the
+// stream type and the format must match: the D415's stereo imagers are color
+// sensors, so its stereo module also offers RGB8 profiles on the INFRARED
+// stream, and a format-only match would mistake those for the color stream.
+template <typename SensorT, typename VideoStreamProfileT>
+bool profileServesStream(const VideoStreamProfileT &profile) {
+  return profile.stream_type() == SensorTypeTraits<SensorT>::stream_type and
+         profile.format() == SensorTypeTraits<SensorT>::format_type;
+}
+
 template <typename DeviceT, typename ConfigT, typename SensorT,
           typename VideoStreamProfileT, typename ViamConfigT>
 std::shared_ptr<ConfigT>
@@ -432,8 +442,8 @@ createSingleSensorConfig(std::shared_ptr<DeviceT> dev,
   // Query all sensors for the device
   auto sensors = dev->query_sensors();
 
-  // Select by stream format rather than by sensor extension type: on most
-  // D400 cameras color and depth come from dedicated sensors, but on the
+  // Select by stream type and format rather than by sensor extension type:
+  // on most D400 cameras color and depth come from dedicated sensors, but on the
   // D405 the single stereo sensor serves both streams and does not cast to
   // rs2::color_sensor.
   for (auto &s : sensors) {
@@ -446,7 +456,7 @@ createSingleSensorConfig(std::shared_ptr<DeviceT> dev,
         continue;
       }
       auto csp = cp.template as<VideoStreamProfileT>();
-      if (csp.format() != SensorTypeTraits<SensorT>::format_type) {
+      if (not profileServesStream<SensorT>(csp)) {
         continue;
       }
       if (not sensor_serves_stream) {
@@ -490,7 +500,7 @@ std::shared_ptr<ConfigT> createSwD2CAlignConfig(std::shared_ptr<DeviceT> dev,
   // Query all sensors for the device
   auto sensors = dev->query_sensors();
 
-  // Collect color and depth profiles by stream format from every sensor
+  // Collect color and depth profiles by stream type and format from every sensor
   // rather than looking for a dedicated color sensor and a dedicated depth
   // sensor: on the D405 the single stereo sensor serves both streams and
   // does not cast to rs2::color_sensor.
@@ -511,10 +521,10 @@ std::shared_ptr<ConfigT> createSwD2CAlignConfig(std::shared_ptr<DeviceT> dev,
         continue;
       }
       auto vsp = p.template as<VideoStreamProfileT>();
-      if (vsp.format() == SensorTypeTraits<ColorSensorT>::format_type) {
+      if (profileServesStream<ColorSensorT>(vsp)) {
         color_profiles.push_back(p);
         serves_color = true;
-      } else if (vsp.format() == SensorTypeTraits<DepthSensorT>::format_type) {
+      } else if (profileServesStream<DepthSensorT>(vsp)) {
         depth_profiles.push_back(p);
         serves_depth = true;
       }
@@ -530,14 +540,8 @@ std::shared_ptr<ConfigT> createSwD2CAlignConfig(std::shared_ptr<DeviceT> dev,
   // Find matching profiles
   for (auto &cp : color_profiles) {
     auto csp = cp.template as<VideoStreamProfileT>();
-    if (csp.format() != SensorTypeTraits<ColorSensorT>::format_type) {
-      continue;
-    }
     for (auto &dp : depth_profiles) {
       auto dsp = dp.template as<VideoStreamProfileT>();
-      if (dsp.format() != SensorTypeTraits<DepthSensorT>::format_type) {
-        continue;
-      }
       if (checkIfMatchingColorDepthProfiles(csp, dsp, logger) and
           ((not viamConfig.width) or (viamConfig.width == csp.width())) and
           ((not viamConfig.height) or (viamConfig.height == csp.height()))) {

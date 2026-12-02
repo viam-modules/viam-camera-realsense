@@ -89,6 +89,17 @@ public:
         stream_index_(stream_index) {}
 
   rs2_format format() const { return format_; }
+  // Mirrors real devices: RGB8 rides the color stream and Z16 the depth
+  // stream unless a test sets stream_type_ (e.g. D415 RGB8-on-infrared).
+  rs2_stream stream_type() const {
+    if (stream_type_ != RS2_STREAM_ANY) {
+      return stream_type_;
+    }
+    if (format_ == RS2_FORMAT_RGB8) {
+      return RS2_STREAM_COLOR;
+    }
+    return format_ == RS2_FORMAT_Z16 ? RS2_STREAM_DEPTH : RS2_STREAM_INFRARED;
+  }
   int width() const { return width_; }
   int height() const { return height_; }
   int fps() const { return fps_; }
@@ -99,6 +110,7 @@ public:
   int height_ = 480;
   int fps_ = 30;
   int stream_index_ = 0;
+  rs2_stream stream_type_ = RS2_STREAM_ANY;
 };
 
 // SimpleStreamProfile: Wrapper that can convert to SimpleVideoStreamProfile
@@ -108,8 +120,12 @@ public:
   template <typename T> bool is() const { return true; }
 
   template <typename T> T as() const {
-    return T{format_, width_, height_, fps_, stream_index_};
+    T video{format_, width_, height_, fps_, stream_index_};
+    video.stream_type_ = stream_type_;
+    return video;
   }
+
+  rs2_stream stream_type_ = RS2_STREAM_ANY;
 
   rs2_format format_;
   int width_;
@@ -1571,6 +1587,122 @@ TEST_F(DeviceTest, CreateSingleSensorConfig_D405ColorFromStereoSensor) {
 
   EXPECT_NE(result, nullptr) << "createSingleSensorConfig should find the "
                                 "color stream on the stereo sensor";
+}
+
+// D415 topology: the stereo imagers are color sensors, so the stereo module
+// (enumerated first) offers RGB8 profiles on the INFRARED stream next to
+// Z16, and a dedicated RGB sensor serves the real color stream.
+struct D415Sensors {
+  SimpleSensor stereo;
+  SimpleSensor rgb;
+};
+
+static D415Sensors makeD415Sensors() {
+  D415Sensors s;
+  s.stereo.set_sensor_type(false, true);
+  s.rgb.set_sensor_type(true, false);
+
+  // Infrared RGB8 at a mode the RGB sensor does not offer, so a wrong pick
+  // is visible in the enabled stream.
+  SimpleStreamProfile ir_rgb8;
+  ir_rgb8.format_ = RS2_FORMAT_RGB8;
+  ir_rgb8.stream_type_ = RS2_STREAM_INFRARED;
+  ir_rgb8.width_ = 640;
+  ir_rgb8.height_ = 480;
+  ir_rgb8.fps_ = 90;
+  ir_rgb8.stream_index_ = 1;
+
+  SimpleStreamProfile depth;
+  depth.format_ = RS2_FORMAT_Z16;
+  depth.width_ = 640;
+  depth.height_ = 480;
+  depth.fps_ = 30;
+  depth.stream_index_ = 0;
+
+  SimpleStreamProfile color;
+  color.format_ = RS2_FORMAT_RGB8;
+  color.width_ = 640;
+  color.height_ = 480;
+  color.fps_ = 30;
+  color.stream_index_ = 0;
+
+  s.stereo.set_stream_profiles({ir_rgb8, depth});
+  s.rgb.set_stream_profiles({color});
+  return s;
+}
+
+TEST_F(DeviceTest, CreateSingleSensorConfig_D415IgnoresInfraredRGB8) {
+  test_utils::LogCaptureFixture log_capture;
+  viam::sdk::LogSource logger;
+
+  auto mock_device = std::make_shared<SimpleDevice>();
+  auto sensors = makeD415Sensors();
+
+  // The stereo module does not serve color, so it must be left alone;
+  // global timestamp goes on the RGB sensor that serves the stream.
+  EXPECT_CALL(*sensors.stereo.mock(), supports(_)).Times(0);
+  EXPECT_CALL(*sensors.stereo.mock(), set_option(_, _)).Times(0);
+  EXPECT_CALL(*sensors.rgb.mock(), supports(RS2_OPTION_GLOBAL_TIME_ENABLED))
+      .Times(1)
+      .WillOnce(Return(true));
+  EXPECT_CALL(*sensors.rgb.mock(),
+              set_option(RS2_OPTION_GLOBAL_TIME_ENABLED, 1.0f))
+      .Times(1);
+
+  mock_device->set_sensors({sensors.stereo, sensors.rgb});
+
+  RsResourceConfig viam_config(
+      "d415_serial", "test_camera", {realsense::sensors::SensorType::color},
+      std::optional<int>{640}, std::optional<int>{480});
+
+  auto result =
+      createSingleSensorConfig<SimpleDevice, SimpleConfig, rs2::color_sensor,
+                               SimpleVideoStreamProfile, RsResourceConfig>(
+          mock_device, viam_config, logger);
+
+  EXPECT_NE(result, nullptr);
+}
+
+TEST_F(DeviceTest, CreateSwD2CAlignConfig_D415IgnoresInfraredRGB8) {
+  test_utils::LogCaptureFixture log_capture;
+  viam::sdk::LogSource logger;
+
+  auto mock_device = std::make_shared<SimpleDevice>();
+  auto sensors = makeD415Sensors();
+
+  EXPECT_CALL(*sensors.stereo.mock(), supports(_))
+      .Times(::testing::AnyNumber())
+      .WillRepeatedly(Return(false));
+  EXPECT_CALL(*sensors.rgb.mock(), supports(_))
+      .Times(::testing::AnyNumber())
+      .WillRepeatedly(Return(false));
+  // Auto-exposure priority belongs to the sensor serving color: the RGB
+  // sensor, never the stereo module.
+  EXPECT_CALL(*sensors.stereo.mock(),
+              supports(RS2_OPTION_AUTO_EXPOSURE_PRIORITY))
+      .Times(0);
+  EXPECT_CALL(*sensors.rgb.mock(), supports(RS2_OPTION_AUTO_EXPOSURE_PRIORITY))
+      .Times(1)
+      .WillOnce(Return(false));
+
+  mock_device->set_sensors({sensors.stereo, sensors.rgb});
+
+  // No resolution requested: the first color profile that pairs with a
+  // depth profile wins, so the 90 fps infrared profile must not be in the
+  // running at all.
+  RsResourceConfig viam_config("d415_serial", "test_camera",
+                               {realsense::sensors::SensorType::color,
+                                realsense::sensors::SensorType::depth},
+                               std::nullopt, std::nullopt);
+
+  auto result =
+      createSwD2CAlignConfig<SimpleDevice, SimpleConfig, rs2::color_sensor,
+                             rs2::depth_sensor, SimpleVideoStreamProfile,
+                             RsResourceConfig>(mock_device, viam_config,
+                                               logger);
+
+  EXPECT_NE(result, nullptr)
+      << "Color from the RGB sensor should pair with depth at 30 fps";
 }
 
 TEST_F(DeviceTest, CreateSwD2CAlignConfig_NoColorProfiles_ReturnsNullptr) {
