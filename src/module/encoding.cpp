@@ -144,9 +144,7 @@ encodeDepthFrameToResponse(rs2::depth_frame const &frame) {
     throw std::runtime_error("[encodeDepthFrameToResponse] frame profile is "
                              "not a video stream profile");
   }
-  // image/vnd.viam.dep values are millimeters. Most D400 cameras use 1 mm
-  // depth units so the raw values pass through unchanged, but the D405
-  // defaults to 0.1 mm units and must be rescaled.
+  // Depth units vary by model (1 mm on most D400s, 0.1 mm on the D405).
   float mm_per_unit = 1.0f;
   try {
     const float meters_per_unit = frame.get_units();

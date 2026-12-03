@@ -155,8 +155,7 @@ void disableAutoExposurePriority(SensorT &sensor,
   // temporal alignment with depth (causes 5-20ms timestamp drift).
   // Tradeoff: slightly worse exposure in changing light conditions,
   // but tight temporal sync (mostly <5ms) between color and depth.
-  // supports() can throw too, so it stays inside the try: a failure here
-  // must not abort config creation.
+  // supports() can throw as well; neither failure may abort config creation.
   try {
     if (sensor.supports(RS2_OPTION_AUTO_EXPOSURE_PRIORITY)) {
       // Disable auto-exposure priority to ensure constant FPS
@@ -442,9 +441,8 @@ createSingleSensorConfig(std::shared_ptr<DeviceT> dev,
   // Query all sensors for the device
   auto sensors = dev->query_sensors();
 
-  // Select by stream type and format rather than by sensor extension type:
-  // on most D400 cameras color and depth come from dedicated sensors, but on
-  // the D405 the single stereo sensor serves both streams and does not cast to
+  // Select by the stream a sensor serves, not by its extension type: the
+  // D405's single stereo sensor serves color too and is not an
   // rs2::color_sensor.
   for (auto &s : sensors) {
     auto profiles = s.get_stream_profiles();
@@ -499,10 +497,8 @@ std::shared_ptr<ConfigT> createSwD2CAlignConfig(std::shared_ptr<DeviceT> dev,
   // Query all sensors for the device
   auto sensors = dev->query_sensors();
 
-  // Collect color and depth profiles by stream type and format from every
-  // sensor rather than looking for a dedicated color sensor and a dedicated
-  // depth sensor: on the D405 the single stereo sensor serves both streams and
-  // does not cast to rs2::color_sensor.
+  // Collect color and depth profiles from every sensor: on the D405 one
+  // sensor serves both streams.
   using SensorVectorT = decltype(sensors);
   using ProfileVectorT =
       std::decay_t<decltype(std::declval<typename SensorVectorT::value_type>()
