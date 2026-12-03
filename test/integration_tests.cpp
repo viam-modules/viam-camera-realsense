@@ -869,6 +869,20 @@ TEST_F(SoftwareDeviceTest, D405_DepthImageIsMillimetersAndMatchesPointCloud) {
   }
 }
 
+// Aligned depth is a new frame made by rs2::align; it has to keep the depth
+// units of the frame it came from.
+TEST_F(SoftwareDeviceTest, D405_AlignedDepthImageIsMillimeters) {
+  ProtoStruct align;
+  align["align_color_depth"] = true;
+  auto &rs = streamingResource(d405Spec(), align);
+  auto const &cam = *cameras_.front();
+
+  auto map = DepthMap::parse(findImage(rs.get_images({}, {}), "depth").bytes);
+  ASSERT_EQ(map.width, static_cast<std::uint64_t>(kWidth));
+  // Identity extrinsics and shared intrinsics: alignment keeps each pixel.
+  EXPECT_NEAR(map.at(37, 101), cam.depthAt(37, 101) * 0.1, 0.5);
+}
+
 TEST_F(SoftwareDeviceTest, D405_ColorOnlyComesFromTheStereoSensor) {
   auto &cam = addCamera(d405Spec());
   ProtoStruct attrs;
