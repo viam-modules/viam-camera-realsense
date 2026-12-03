@@ -378,8 +378,7 @@ Support for specific hardware is known for the following devices. The table is n
 | Orin Nano JetPack 5.1 |      |      |  X   |   X   |  X   |
 | UP 4000               |      |      |  X   |       |      |
 | macOS                 |      |      |      |  (1)  |      |
-
-D405 support is implemented (the module accounts for its single-sensor design, where the color stream is served by the depth left imager, and its 0.1 mm default depth units) but has not yet been validated on the platforms above.
+| Ubuntu 24.04 x86_64   |  X   |      |      |       |      |
 
 (1) macOS support is experimental. The module has to run as root (see [macOS Distribution Recommendation](#macos-distribution-recommendation)). Firmware updates are not supported on macOS.
 
