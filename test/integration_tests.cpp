@@ -97,7 +97,13 @@ struct SoftwareCameraSpec {
   std::string name{"Intel RealSense D435"};
   std::string usb_descriptor{"3.2"};
   DepthPattern depth_pattern{DepthPattern::ramp};
+  // Base of the ramp in raw depth units (millimeters at the default units).
   std::uint16_t depth_base_mm{400};
+  // Meters per raw depth unit. The D405 defaults to 0.0001 (0.1 mm).
+  float depth_units{kDepthUnits};
+  // D405 topology: the stereo sensor serves the color stream too and there
+  // is no RGB sensor.
+  bool single_sensor{false};
   rs2_intrinsics depth_intrinsics{pinholeIntrinsics()};
   rs2_intrinsics color_intrinsics{pinholeIntrinsics()};
   rs2_extrinsics depth_to_color{identityExtrinsics()};
@@ -112,8 +118,9 @@ class SoftwareCamera {
 public:
   explicit SoftwareCamera(SoftwareCameraSpec spec)
       : spec_(std::move(spec)), depth_sensor_(dev_.add_sensor("Stereo Module")),
-        color_sensor_(dev_.add_sensor("RGB Camera")), depth_(kWidth * kHeight),
-        color_(kWidth * kHeight * 3) {
+        color_sensor_(spec_.single_sensor ? depth_sensor_
+                                          : dev_.add_sensor("RGB Camera")),
+        depth_(kWidth * kHeight), color_(kWidth * kHeight * 3) {
     dev_.register_info(RS2_CAMERA_INFO_NAME, spec_.name);
     dev_.register_info(RS2_CAMERA_INFO_SERIAL_NUMBER, spec_.serial);
     dev_.register_info(RS2_CAMERA_INFO_FIRMWARE_VERSION, "5.16.0.1");
@@ -131,7 +138,8 @@ public:
          spec_.color_intrinsics});
 
     // DEPTH_UNITS is also what makes the sensor cast to rs2::depth_sensor.
-    depth_sensor_.add_read_only_option(RS2_OPTION_DEPTH_UNITS, kDepthUnits);
+    depth_sensor_.add_read_only_option(RS2_OPTION_DEPTH_UNITS,
+                                       spec_.depth_units);
     addOption(RS2_OPTION_LASER_POWER, 0, 360, 150, 30);
     addOption(RS2_OPTION_EMITTER_ENABLED, 0, 1, 1, 1);
     addOption(RS2_OPTION_VISUAL_PRESET, 0, RS2_RS400_VISUAL_PRESET_COUNT - 1,
@@ -178,13 +186,18 @@ public:
       int frame_number = 0;
       while (feeding_) {
         double const ts = time::getNowMs();
-        depth_sensor_.on_video_frame({depth_.data(), [](void *) {}, kWidth * 2,
-                                      2, ts, RS2_TIMESTAMP_DOMAIN_SYSTEM_TIME,
-                                      frame_number, depth_profile_.get(),
-                                      kDepthUnits});
-        color_sensor_.on_video_frame({color_.data(), [](void *) {}, kWidth * 3,
-                                      3, ts, RS2_TIMESTAMP_DOMAIN_SYSTEM_TIME,
-                                      frame_number, color_profile_.get(), 0.f});
+        if (emits(RS2_STREAM_DEPTH)) {
+          depth_sensor_.on_video_frame(
+              {depth_.data(), [](void *) {}, kWidth * 2, 2, ts,
+               RS2_TIMESTAMP_DOMAIN_SYSTEM_TIME, frame_number,
+               depth_profile_.get(), spec_.depth_units});
+        }
+        if (emits(RS2_STREAM_COLOR)) {
+          color_sensor_.on_video_frame(
+              {color_.data(), [](void *) {}, kWidth * 3, 3, ts,
+               RS2_TIMESTAMP_DOMAIN_SYSTEM_TIME, frame_number,
+               color_profile_.get(), 0.f});
+        }
         ++frame_number;
         std::this_thread::sleep_for(std::chrono::milliseconds(1000 / kFps));
       }
@@ -213,6 +226,19 @@ public:
   SoftwareCameraSpec const &spec() const { return spec_; }
 
 private:
+  // A camera only emits the streams that were opened. With one sensor per
+  // stream the unopened sensor drops its frames by itself; a shared sensor
+  // would forward frames of the unopened stream, so filter those here.
+  bool emits(rs2_stream stream) {
+    if (not spec_.single_sensor) {
+      return true;
+    }
+    auto const active = depth_sensor_.get_active_streams();
+    return std::any_of(active.begin(), active.end(), [stream](auto const &p) {
+      return p.stream_type() == stream;
+    });
+  }
+
   void addOption(rs2_option opt, float min, float max, float def, float step) {
     rs2::option_range range{};
     range.min = min;
@@ -804,6 +830,93 @@ TEST_F(SoftwareDeviceTest, SensorsDepthOnly_ServesDepthAndRefusesPointCloud) {
   } catch (std::runtime_error const &e) {
     EXPECT_THAT(e.what(), HasSubstr("no color frame"));
   }
+}
+
+// ---- D405: one sensor for both streams, 0.1 mm depth units ----
+
+SoftwareCameraSpec d405Spec() {
+  SoftwareCameraSpec spec;
+  spec.name = "Intel RealSense D405";
+  spec.single_sensor = true;
+  spec.depth_units = 0.0001f;
+  spec.depth_base_mm = 4000; // raw units: the ramp starts at 400 mm
+  return spec;
+}
+
+// image/vnd.viam.dep is millimeters, so the raw 0.1 mm values have to be
+// rescaled on the way out, and the result has to agree with the point cloud
+// (which librealsense scales to meters itself).
+TEST_F(SoftwareDeviceTest, D405_DepthImageIsMillimetersAndMatchesPointCloud) {
+  auto &rs = streamingResource(d405Spec());
+  auto const &cam = *cameras_.front();
+
+  auto images = rs.get_images({}, {});
+  auto jpeg = JpegHeader::parse(findImage(images, "color").bytes);
+  EXPECT_EQ(jpeg.width, kWidth);
+  EXPECT_EQ(jpeg.height, kHeight);
+
+  auto map = DepthMap::parse(findImage(images, "depth").bytes);
+  ASSERT_EQ(map.width, static_cast<std::uint64_t>(kWidth));
+  auto pcd = Pcd::parse(rs.get_point_cloud("pointcloud/pcd", {}).pc);
+  ASSERT_EQ(pcd.points, static_cast<std::size_t>(kWidth * kHeight));
+
+  for (auto [u, v] : {std::pair{0, 0}, std::pair{kWidth / 2, kHeight / 2},
+                      std::pair{37, 101}, std::pair{kWidth - 1, kHeight - 1}}) {
+    double const mm = cam.depthAt(u, v) * 0.1;
+    EXPECT_NEAR(map.at(u, v), mm, 0.5) << "pixel " << u << "," << v;
+    auto p = pcd.at(static_cast<std::size_t>(v) * kWidth + u);
+    EXPECT_NEAR(p.z * 1000.0, mm, 1e-2) << "pixel " << u << "," << v;
+  }
+}
+
+// Aligned depth is a new frame made by rs2::align; it has to keep the depth
+// units of the frame it came from.
+TEST_F(SoftwareDeviceTest, D405_AlignedDepthImageIsMillimeters) {
+  ProtoStruct align;
+  align["align_color_depth"] = true;
+  auto &rs = streamingResource(d405Spec(), align);
+  auto const &cam = *cameras_.front();
+
+  auto map = DepthMap::parse(findImage(rs.get_images({}, {}), "depth").bytes);
+  ASSERT_EQ(map.width, static_cast<std::uint64_t>(kWidth));
+  // Identity extrinsics and shared intrinsics: alignment keeps each pixel.
+  EXPECT_NEAR(map.at(37, 101), cam.depthAt(37, 101) * 0.1, 0.5);
+}
+
+TEST_F(SoftwareDeviceTest, D405_ColorOnlyComesFromTheStereoSensor) {
+  auto &cam = addCamera(d405Spec());
+  ProtoStruct attrs;
+  attrs["serial_number"] = cam.spec().serial;
+  attrs["sensors"] = ProtoList{"color"};
+  auto &rs = makeResource(makeConfig(attrs));
+  cam.startFeeding();
+  ASSERT_TRUE(waitForFrames(rs));
+
+  auto images = rs.get_images({}, {});
+  ASSERT_EQ(images.images.size(), 1u);
+  EXPECT_EQ(images.images[0].source_name, "color");
+}
+
+TEST_F(SoftwareDeviceTest, D405_DepthOnlyIsMillimeters) {
+  auto &cam = addCamera(d405Spec());
+  ProtoStruct attrs;
+  attrs["serial_number"] = cam.spec().serial;
+  attrs["sensors"] = ProtoList{"depth"};
+  auto &rs = makeResource(makeConfig(attrs));
+  cam.startFeeding();
+  ASSERT_TRUE(waitForFrames(rs));
+
+  auto images = rs.get_images({}, {});
+  ASSERT_EQ(images.images.size(), 1u);
+  auto map = DepthMap::parse(images.images[0].bytes);
+  EXPECT_NEAR(map.at(10, 10), cam.depthAt(10, 10) * 0.1, 0.5);
+}
+
+TEST_F(SoftwareDeviceTest, D405_GetGeometries) {
+  auto &rs = streamingResource(d405Spec());
+  EXPECT_EQ(rs.get_geometries({}),
+            std::vector<GeometryConfig>{
+                GeometryConfig(pose{9, 0, -7.8}, box({42, 42, 23}), "box")});
 }
 
 // ---- device assignment and lifecycle ----
