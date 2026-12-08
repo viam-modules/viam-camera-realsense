@@ -93,6 +93,8 @@ The following methods of the Viam camera API are supported:
 
 The RealSense D4xx series has multiple imagers at slightly different positions on the device. The **camera frame origin is the color (RGB) sensor** whenever `color` is configured, and the depth left imager otherwise.
 
+On the D405 there is no dedicated RGB sensor: the color stream is served by the depth left imager, so the color and depth frames share an origin.
+
 Everything this module reports lives in that single frame:
 
 - `get_properties` returns that sensor's intrinsics — color when configured, depth otherwise — regardless of `sensors` list order.
@@ -368,14 +370,14 @@ Or, if you aren't using the Viam app to manage your machine's configuration, mod
 
 Support for specific hardware is known for the following devices. The table is not complete and subject to change.
 
-| Devices               | D415 | D435 | D435i | D455 |
-|-----------------------|------|------|-------|------|
-| RPi 4B/5 Trixie       |      |  X   |   X   |      |
-| RPi 4B/5 Bookworm     |      |  X   |   X   |      |
-| RPi 4B Bullseye       |      |  X   |       |      |
-| Orin Nano JetPack 5.1 |      |  X   |   X   |  X   |
-| UP 4000               |      |  X   |       |      |
-| macOS                 |      |      |  (1)  |      |
+| Devices               | D405 | D415 | D435 | D435i | D455 |
+|-----------------------|------|------|------|-------|------|
+| RPi 4B/5 Trixie       |  X   |      |  X   |   X   |      |
+| RPi 4B/5 Bookworm     |  X   |      |  X   |   X   |      |
+| RPi 4B Bullseye       |  X   |      |  X   |       |      |
+| Orin Nano JetPack 5.1 |  X   |      |  X   |   X   |  X   |
+| UP 4000               |  X   |      |  X   |       |      |
+| macOS                 |      |      |      |  (1)  |      |
 
 (1) macOS support is experimental. The module has to run as root (see [macOS Distribution Recommendation](#macos-distribution-recommendation)). Firmware updates are not supported on macOS.
 
