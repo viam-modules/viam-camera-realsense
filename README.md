@@ -378,9 +378,10 @@ Support for specific hardware is known for the following devices. The table is n
 | Orin Nano JetPack 5.1 |      |      |  X   |   X   |  X   |
 | UP 4000               |      |      |  X   |       |      |
 | macOS                 |      |      |      |  (1)  |      |
-| Ubuntu 24.04 x86_64   |  X   |      |      |       |      |
 
 (1) macOS support is experimental. The module has to run as root (see [macOS Distribution Recommendation](#macos-distribution-recommendation)). Firmware updates are not supported on macOS.
+
+The D405 is supported across the same platforms as the older models.
 
 ## Linux distribution recommendation
 
