@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 
 # Linux relies on the environment's default profile (the cpp-sdk-conan
 # images bake one; the cloud builder detects one). The detected profile says
-# cppstd=gnu17, so pin 17 or package_ids miss the published binaries.
+# cppstd=gnu17, so pin 20 or package_ids miss the published binaries.
 if [ "$(uname -s)" = "Darwin" ]; then
     PROFILE=./etc/conan/macos.profile
 else
@@ -21,7 +21,7 @@ fi
 conan create . \
     -o "&:with_tests=False" \
     -pr:a "${PROFILE}" \
-    -s:a compiler.cppstd=17 \
+    -s:a compiler.cppstd=20 \
     -s:a build_type=Release \
     -s:a "viam-cpp-sdk/*:build_type=RelWithDebInfo" \
     -s "viam-camera-realsense/*:build_type=RelWithDebInfo" \
@@ -30,7 +30,7 @@ conan create . \
 
 conan install --requires=viam-camera-realsense/0.0.1 \
     -pr:a "${PROFILE}" \
-    -s:a compiler.cppstd=17 \
+    -s:a compiler.cppstd=20 \
     -s:a build_type=Release \
     -s:a "viam-cpp-sdk/*:build_type=RelWithDebInfo" \
     -s "viam-camera-realsense/*:build_type=RelWithDebInfo" \

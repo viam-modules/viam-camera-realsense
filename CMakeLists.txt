@@ -66,7 +66,7 @@ target_include_directories(viamrealsense
 )
 
 target_compile_features(viamrealsense PUBLIC
-    cxx_std_17
+    cxx_std_20
 )
 target_link_libraries(viamrealsense
     PUBLIC

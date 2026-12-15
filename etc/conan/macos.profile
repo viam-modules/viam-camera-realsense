@@ -5,7 +5,7 @@ include(default)
 
 [settings]
 build_type=Release
-compiler.cppstd=17
+compiler.cppstd=20
 # set to match SDK's version
 os.version=14.0
 arch=armv8

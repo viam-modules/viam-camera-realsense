@@ -29,10 +29,10 @@ class ViamRealsense(ConanFile):
         self.version = re.search("set\(CMAKE_PROJECT_VERSION (.+)\)", content).group(1).strip()
 
     def validate(self):
-        check_min_cppstd(self, 17)
+        check_min_cppstd(self, 20)
 
     def requirements(self):
-        self.requires("viam-cpp-sdk/0.45.0")
+        self.requires("viam-cpp-sdk/0.46.0")
         self.requires("librealsense/2.57.7")
         self.requires("libjpeg-turbo/[>=2.1.0 <3]")
         self.requires("libcurl/[>=8.0.0 <9]")
